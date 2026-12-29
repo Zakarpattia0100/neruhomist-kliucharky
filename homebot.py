@@ -13,8 +13,22 @@ def save(name,data):
     tmp=Path(name+'.tmp')
     tmp.write_text(json.dumps(data,ensure_ascii=False),'utf8')
     tmp.replace(name)
+from requests.adapters import HTTPAdapter
+from urllib3.util.retry import Retry
+web=requests.Session()
+web.headers.update({'Accept':'text/html,application/xhtml+xml','Accept-Language':'uk-UA,uk;q=0.9'})
+web.mount('https://',HTTPAdapter(max_retries=Retry(total=1,status_forcelist=[502,503,504],respect_retry_after_header=False,raise_on_status=False)))
+def reason(exc):
+    if isinstance(exc,requests.HTTPError):
+        n=exc.response.status_code
+        return 'HTTP '+str(n)+{403:' — доступ обмежено',429:' — забагато запитів',404:' — сторінку не знайдено'}.get(n,'')
+    if isinstance(exc,requests.Timeout):return 'час очікування вичерпано'
+    if isinstance(exc,requests.ConnectionError):return 'немає з’єднання'
+    if isinstance(exc,LayoutError):return str(exc)
+    return type(exc).__name__
+class LayoutError(Exception):pass
 def get(url):
-    r=requests.get(url,timeout=20,headers={'Accept-Language':'uk-UA,uk;q=0.9'})
+    r=web.get(url,timeout=(8,30))
     r.raise_for_status()
     return BeautifulSoup(r.content,'html.parser',from_encoding='utf-8')
 def txt(node):
@@ -48,10 +62,20 @@ def scan(errors):
     for path in ['klyucharki/']+['mukachevo/q-'+x+'/' for x in ['ключарки','ключарках','ключарок']]:
         try:
             page=get(OL+path)
-            cards=page.select('[data-cy=l-card]')
-            if not cards and not re.search('не знай|знайдено 0|немає оголошень',txt(page),re.I):raise ValueError()
+            cards=page.select('[data-cy="l-card"],[data-testid="l-card"]')
+            if not cards:
+                for anchor in page.select('a[href*="/obyavlenie/"]'):
+                    container=next((el for el in anchor.parents if el.name in ('article','li','div') and el.select_one('[data-testid="location-date"]')),None)
+                    if container:cards.append(container)
+            if not cards:
+                if re.search('captcha|access denied|verify you are human|just a moment',txt(page),re.I):
+                    raise LayoutError('сайт просить перевірку доступу')
+                if re.search('не знайдено оголошень|знайдено 0|немає оголошень|нічого не знайдено',txt(page),re.I):continue
+                raise LayoutError('сторінка без розпізнаних карток')
+            if not any(c.select_one('[data-testid="location-date"]') for c in cards):
+                raise LayoutError('не розпізнано місце оголошення')
             for card in cards:
-                loc=txt(card.select_one('[data-testid=location-date]'))
+                loc=txt(card.select_one('[data-testid="location-date"]'))
                 if not local(loc) and (path=='klyucharki/' or not loc.startswith('Мукачево')):continue
                 if card.find_previous(string=re.compile('оголошення на більшій відстані|Оголошення з інших регіонів',re.I)):break
                 a=card.select_one('a[href*="/obyavlenie/"]')
@@ -67,12 +91,18 @@ def scan(errors):
                     desc=txt(d.select_one('[data-testid=ad_description]'))
                     params=txt(d.select_one('[data-testid=ad-parameters-container]'))
                     cost=txt(d.select_one('[data-testid=ad-price-container]'))
-                    if not desc and not cost:raise ValueError()
+                    if not desc:desc=txt(d.select_one('[data-testid="description-box-content"]'))
+                    if not cost:cost=txt(d.select_one('[data-testid="prices-wrapper"]'))
+                    if not desc and not cost:raise LayoutError('не розпізнано опис і ціну')
                     if not local(loc) and not local(title+' '+desc):continue
                     if re.search('центр[ііу] Мукачева|у місті Мукачево|с[.]? Павшино',title+' '+desc,re.I) and not local(desc):continue
                     yield record(url,title,(params+' '+desc if 'Загальна площа' in params else desc+' '+params),cost,re.search('оренд|здам|подобов|аренд|сдам',txt(d.title),re.I))
-                except Exception: errors.add('OLX • картки')
-        except Exception: errors.add('OLX • '+path)
+                except Exception as exc:
+                    errors.add('OLX • картки • '+reason(exc))
+                    if isinstance(exc,requests.HTTPError) and exc.response.status_code in (403,429):break
+        except Exception as exc:
+            errors.add('OLX • '+reason(exc))
+            if isinstance(exc,requests.HTTPError) and exc.response.status_code in (403,429):break
     for path in ['prodazha-nedvizhimosti','arenda-nedvizhimosti','arenda-domov','arenda-kom-nedvizhimosti','arenda-uchastkov']:
         try:
             page=get(RI+path+'/kliucharky/')
@@ -197,7 +227,11 @@ def main():
         else:send('Ключарки • нові об’єкти та зниження цін. В історії пропозицій: '+str(state.get('count',0)))
     if cfg['owner']:
         errors=set()
-        items=changes(list(scan(errors)),state)
+        rows=list(scan(errors))
+        items=changes(rows,state)
+        if manual:
+            count=sum(urlsplit(x['url']).hostname=='www.olx.ua' for x in rows)
+            send('OLX • отримано карток до відбору повторів — '+str(count)+(' • перевірка неповна' if any(e.startswith('OLX') for e in errors) else ''))
         for rent in [False,True]:
             head='🔑 Оренда' if rent else '🏠 Продаж'
             msg=head
@@ -211,7 +245,10 @@ def main():
         state['count']=state.get('count',0)+sum(x['fresh'] for x in items)
         state['errors']={e:min(4,state.get('errors',{}).get(e,0)+1) for e in errors}
         warn=[e for e,n in state['errors'].items() if n==3 or manual]
-        if warn:send('Неповна перевірка • '+', '.join(warn))
+        if warn:
+            note='Неповна перевірка\n'+'\n'.join(sorted(warn))
+            if any(e.startswith('OLX') for e in warn):note+='\nПереглянути Ключарки вручну\n'+OL+'klyucharki/'
+            send(note)
     if json.dumps(state,sort_keys=True)!=initial:persist(state,box)
 if __name__=='__main__':
     try:main()
