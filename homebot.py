@@ -61,121 +61,110 @@ def check(page):
 
 OL='https://www.olx.ua/uk/nedvizhimost/'
 RI='https://dom.ria.com/uk/'
-import sys,shutil,tempfile
-from contextlib import ExitStack
+LUN='https://lun.ua/'
+SV='https://svitbudov.com'
+sources=('ЛУН','SvitBudov','DIM.RIA')
+def lun_cards(page):
+    decoder=json.JSONDecoder()
+    chunks=[]
+    for script in page.select('script'):
+        value=str(script.string or '')
+        if 'self.__next_f.push(' in value:
+            try:
+                a=decoder.raw_decode(value.split('self.__next_f.push(',1)[1])[0]
+                if len(a)>1 and isinstance(a[1],str):chunks.append(a[1])
+            except (ValueError,IndexError):continue
+        elif '"urlRaw"' in value:chunks.append(value)
+    text=''.join(chunks)
+    for m in re.finditer(r'\{\s*"id":\s*\d+,\s*"urlRaw"',text):
+        try:d=decoder.raw_decode(text,m.start())[0]
+        except ValueError:continue
+        if 'geo' in d and 'price' in d:yield d
 
-class StopOLX(LayoutError):pass
-
-def open_browser(stack):
-    clean={k:v for k,v in os.environ.items() if k in ('PATH','HOME','LANG','TMPDIR','LD_LIBRARY_PATH','TZ')}
-    try:
-        import playwright.sync_api as api
-    except ModuleNotFoundError:
-        if os.getenv('GITHUB_ACTIONS')!='true':raise StopOLX('потрібна бібліотека playwright')
-        dep=stack.enter_context(tempfile.TemporaryDirectory())
+def correct(geo,desc):
+    if re.search(r'Мукачево,? вул\.',desc,re.I) and not re.search(r'с(?:елі|ело|\.)\s*Ключарк',desc,re.I):return False
+    if re.search(r'центр[іу] Мукачева|Мукачево,? вул\.|с\. ?Павшино',desc,re.I) and not local(desc):return False
+    return local(geo) or re.search(r'(?:село|селі|с\s*\.|в |у )\s*Ключарк(?:и|ах)\b',desc,re.I)
+def lun(errors):
+    tasks=[('sale/uz/houses-kliucharky','Будинок'),('rent/uz/houses-kliucharky','Будинок'),
+           ('sale/uz/region-land-mukachivskyi-district','Ділянка'),
+           ('sale/uz/region-commercial-mukachivskyi-district','Комерція'),
+           ('rent/uz/region-commercial-mukachivskyi-district','Комерція')]
+    for path,kind in tasks:
         try:
-            subprocess.run([sys.executable,'-m','pip','install','--quiet','--only-binary=:all:','--target',dep,'playwright==1.55.0'],env=clean,check=True,timeout=110)
-        except subprocess.SubprocessError:raise StopOLX('не встановився Playwright')
-        sys.path.insert(0,dep)
-        import playwright.sync_api as api
-    chrome=shutil.which('google-chrome') or shutil.which('chromium')
-    if not chrome:raise StopOLX('на сервері немає Chrome')
-    pw=stack.enter_context(api.sync_playwright())
-    try:
-        browser=pw.chromium.launch(executable_path=chrome,headless=True,env=clean)
-    except api.Error:raise StopOLX('Chrome не запустився')
-    stack.callback(browser.close)
-    page=browser.new_page(locale='uk-UA',accept_downloads=False)
-    page.set_default_timeout(12000)
-    page.on('popup',lambda p:p.close())
-    return page
-
-def document(tab,url):
-    from playwright.sync_api import TimeoutError as BrowserTimeout,Error as BrowserError
-    if urlsplit(url).hostname!='www.olx.ua' or not url.startswith('https://'):raise StopOLX('неправильна адреса OLX')
-    detail='/obyavlenie/' in url
-    target='[data-testid="ad-price-container"],[data-testid="prices-wrapper"],[data-testid="ad_description"]' if detail else '[data-cy="l-card"],[data-testid="l-card"],[data-testid="location-date"]'
-    try:
-        res=tab.goto(url,wait_until='domcontentloaded',timeout=30000)
-        status=res.status if res else 0
-        if status in (403,429):raise StopOLX('Chrome • HTTP '+str(status))
-        if detail and status in (404,410):return None
-        try:tab.locator(target).first.wait_for(state='attached',timeout=12000)
-        except BrowserTimeout:pass
-        if urlsplit(tab.url).hostname!='www.olx.ua':raise StopOLX('OLX перенаправив на інший сайт')
-        if not tab.locator(target).count():
-            body=tab.locator('body').inner_text(timeout=4000)
-            if re.search('captcha|verify you are human|access denied|підтвердьте, що ви|перевірка безпеки',body,re.I):
-                raise StopOLX('Chrome • потрібна перевірка доступу')
-            if status>=400:raise StopOLX('Chrome • HTTP '+str(status))
-            if detail and re.search('неактивне|видалено|недоступне|не знайдено',body,re.I):return None
-        return BeautifulSoup(tab.content(),'html.parser')
-    except BrowserTimeout:raise StopOLX('Chrome • час очікування вичерпано')
-    except BrowserError as exc:
-        code=re.search('net::ERR_[A-Z_]+',str(exc))
-        raise StopOLX('Chrome • '+(code[0] if code else 'помилка завантаження'))
-
-def scan(errors):
-    try:
-        with ExitStack() as stack:
-            page=open_browser(stack)
-            yield from scan_olx(errors,page)
-    except Exception as exc:
-        errors.add('OLX • '+reason(exc))
-    yield from scan_others(errors)
-
-def scan_olx(errors,tab):
-    started=time.monotonic()
-    seen=set()
-    for path in ['klyucharki/']+['mukachevo/q-'+x+'/' for x in ['ключарки','ключарках','ключарок']]:
+            time.sleep(1)
+            page=get(LUN+path)
+            cards=list(lun_cards(page))
+            if not cards and not re.search(r'нічого не знайдено|\b0 (будинків|ділянок|пропозицій|об’єктів)',txt(page),re.I):
+                raise LayoutError('картки не розпізнано')
+            if '?' not in path and 'region-' in path:
+                total=re.search(r'\b(\d+) (?:ділян|пропоз|об.єкт|приміщ)',txt(page.main)[:230])
+                if total and int(total[1])>len(cards) and len(cards)>=24:
+                    tasks.extend((path+'?page='+str(i),kind) for i in range(2,min(4,(int(total[1])+23)//24)+1))
+            for d in cards:
+                if d.get('groupPageStatus') not in ('active',None):continue
+                geo=d.get('geo') or ''
+                title=d.get('header') or kind+' • '+geo
+                desc=d.get('text') or ''
+                if not correct(geo,title+' '+desc):continue
+                url=d.get('urlRaw') or ''
+                if not re.match(r'https?://[a-z0-9.-]+/',url,re.I):continue
+                if urlsplit(url).hostname in ('www.olx.ua','dom.ria.com'):url=url.split('?')[0]
+                body=' '.join(str(d[k])+v for k,v in [('areaTotal',' м²'),('areaLand',' соток')] if d.get(k))+' '+geo+' '+desc
+                cur=str(d.get('currency','')).upper()
+                x=record(url,title,body,str(d['price'])+' '+cur,path.startswith('rent'))
+                yield dict(x,source='ЛУН')
+        except Exception as exc:errors.add('ЛУН • '+reason(exc))
+def svit(errors,cache):
+    for mode in ['prodazh','orenda']:
+        for typ,kind in [('zemelni-dilianky','Земельна ділянка'),('budynky','Будинок'),('kvartyry','Квартира'),('komertsiina-nerukhomist','Комерція'),('harazhi','Гараж'),('kimnaty','Кімната')]:
+            try:
+                time.sleep(1)
+                page=get(SV+'/'+mode+'-'+typ+'/kliucharky/')
+                if not local(txt(page.title)+' '+txt(page.select_one('h1'))):raise LayoutError('інший населений пункт')
+                cards=page.select('.ticket__holder')
+                if not cards and not re.search('Знайдено 0|нічого не знайдено',txt(page),re.I):raise LayoutError('картки не розпізнано')
+                for t in cards:
+                    a=t.select_one('a.ticket-link[href]')
+                    if not a or not re.fullmatch(r'/r/\d+/',a['href']):continue
+                    address=txt(t.select_one('.ticket__address'))
+                    title=txt(t.select_one('.ticket__title')) or kind+' • '+address
+                    desc=txt(t.select_one('.ticket__description'))
+                    if not correct(address,desc) or not correct(address,title+' '+desc):continue
+                    link=SV+a['href']
+                    url=cache.get(link)
+                    if not url:
+                        try:
+                            time.sleep(0.6)
+                            r=web.get(link,allow_redirects=False,timeout=10)
+                            m=re.search(r'https://(?:www\.olx\.ua/d/(?:uk/)?obyavlenie/|dom\.ria\.com/(?:uk/)?realty-)[^"\s<>?]+?\.html',r.headers.get('Location','')+' '+r.text)
+                            if m:url=cache[link]=m[0]
+                        except requests.RequestException:pass
+                    labels=txt(t.select_one('.ticket__labels'))
+                    details=re.sub(r'(?<![\d.,])0\s*сот\w*','',labels)+' '+address+' '+desc
+                    ha=re.search(r'(\d+(?:[.,]\d+)?)\s*га\b',desc)
+                    if ha:details=f"{float(ha[1].replace(',','.'))*100:g} соток "+details
+                    x=record(url or link,title,details,txt(t.select_one('.price')),mode=='orenda')
+                    yield dict(x,source='SvitBudov')
+            except Exception as exc:errors.add('SvitBudov • '+reason(exc))
+def scan(errors,state):
+    cache=state.setdefault('links',{})
+    unique={}
+    stats={}
+    for source,feed in [('DIM.RIA',scan_others(errors)),('ЛУН',lun(errors)),('SvitBudov',svit(errors,cache))]:
+        count=0
         try:
-            page=document(tab,OL+path)
-            cards=page.select('[data-cy="l-card"],[data-testid="l-card"]')
-            if not cards:
-                for anchor in page.select('a[href*="/obyavlenie/"]'):
-                    container=next((el for el in anchor.parents if el.name in ('article','li','div') and el.select_one('[data-testid="location-date"]')),None)
-                    if container:cards.append(container)
-            if not cards:
-                if re.search('captcha|access denied|verify you are human|just a moment',txt(page),re.I):
-                    raise LayoutError('сайт просить перевірку доступу')
-                if re.search('не знайдено оголошень|знайдено 0|немає оголошень|нічого не знайдено',txt(page),re.I):continue
-                raise LayoutError('сторінка без розпізнаних карток')
-            if not any(c.select_one('[data-testid="location-date"]') for c in cards):
-                raise LayoutError('не розпізнано місце оголошення')
-            for card in cards:
-                if time.monotonic()-started>390:raise StopOLX('не всі картки встигли завантажитись')
-                loc=txt(card.select_one('[data-testid="location-date"]'))
-                if not local(loc) and (path=='klyucharki/' or not loc.startswith('Мукачево')):continue
-                if card.find_previous(string=re.compile('оголошення на більшій відстані|Оголошення з інших регіонів',re.I)):break
-                a=card.select_one('a[href*="/obyavlenie/"]')
-                if not a:continue
-                url=urljoin(OL,a['href'].split('?')[0])
-                if url in seen or urlsplit(url).hostname!='www.olx.ua':continue
-                seen.add(url)
-                try:
-                    time.sleep(1)
-                    d=document(tab,url)
-                    if d is None:continue
-                    if not check(d):continue
-                    title=txt(d.select_one('h1,[data-testid=offer_title]')) or txt(card.select_one('[data-testid=card-title-link]'))
-                    desc=txt(d.select_one('[data-testid=ad_description]'))
-                    params=txt(d.select_one('[data-testid=ad-parameters-container]'))
-                    cost=txt(d.select_one('[data-testid=ad-price-container]'))
-                    if not desc:desc=txt(d.select_one('[data-testid="description-box-content"]'))
-                    if not cost:cost=txt(d.select_one('[data-testid="prices-wrapper"]'))
-                    if not desc and not cost:raise LayoutError('не розпізнано опис і ціну')
-                    if not local(loc) and not local(title+' '+desc):continue
-                    if not price(cost)[0] and not re.search('обмін|договірна|безкоштовно',cost,re.I):errors.add('OLX • не всі ціни розпізнано')
-                    if re.search('центр[ііу] Мукачева|у місті Мукачево|с[.]? Павшино',title+' '+desc,re.I) and not local(desc):continue
-                    yield record(url,title,(params+' '+desc if 'Загальна площа' in params else desc+' '+params),cost,re.search('оренд|здам|подобов|аренд|сдам',txt(d.title),re.I))
-                except StopOLX:raise
-                except Exception as exc:
-                    errors.add('OLX • картки • '+reason(exc))
-                    if isinstance(exc,requests.HTTPError) and exc.response.status_code in (403,405,429):break
-        except StopOLX:raise
-        except Exception as exc:
-            errors.add('OLX • '+reason(exc))
-            if isinstance(exc,requests.HTTPError) and exc.response.status_code in (403,405,429):break
+            for x in feed:
+                count+=1
+                x.setdefault('source',source if 'facebook.com' not in x['url'] else 'Facebook')
+                k=key(x)
+                if k not in unique or not unique[k]['p']:unique[k]=x
+        except Exception as exc:errors.add(source+' • '+reason(exc))
+        stats[source]=count
+    stats['OLX']=sum(urlsplit(x['url']).hostname=='www.olx.ua' for x in unique.values())
+    state['stats']=stats
+    return list(unique.values())
+
 def scan_others(errors):
     seen=set()
     for path in ['prodazha-nedvizhimosti','arenda-nedvizhimosti','arenda-domov','arenda-kom-nedvizhimosti','arenda-uchastkov']:
@@ -234,6 +223,10 @@ def identities(x):
     desc=re.sub(r'\d+|[^а-яіїєґa-z]+','',raw)
     if len(desc)>125:yield mode+kind+digest(desc)
     if size and area and kind=='house':
+        unit=lambda f:float(f[1].replace(',','.'))
+        if unit(area)>0 and unit(size)>0 and x.get('p'):
+            yield mode+'similar'+str((unit(area),unit(size),x['p'],x['c']))
+
         yield mode+kind+str((float(size[1].replace(',','.')),float(area[1].replace(',','.')),re.sub(r'[^а-яіїєґ]','',x['title'].lower())))
 def changes(rows,state):
     known=set(state.get('seen',[]))
@@ -249,9 +242,11 @@ def changes(rows,state):
         known.update(ids)
         for i in ids:aliases.setdefault(i,group)
         p,c=x['p'],x['c']
-        old=prices.get(k,prices.get(group))
+        old=prices.get(k) if state.get('price_sources',{}).get(k,x.get('source'))==x.get('source') else None
         lower=bool(old and c and old[1]==c and 0<p<old[0])
-        if p and c:prices[k]=[p,c]
+        if p and c:
+            prices[k]=[p,c]
+            state.setdefault('price_sources',{})[k]=x.get('source')
         if group in sent or not (fresh or lower):continue
         sent.add(group)
         label=money(p,c)
@@ -274,22 +269,14 @@ def persist(state,box):
     statefile.write_bytes(box.encrypt(json.dumps(state).encode()))
     for args in [['add','homes.enc'],['commit','-m','Save Telegram search history'],['push','origin','HEAD']]:
         subprocess.run(['git',*args],check=True)
-def report(rows,errors,items,manual):
-    lines=[]
-    for name,host in [('OLX','www.olx.ua'),('DIM.RIA','dom.ria.com')]:
-        issues=sorted({e.split(' • ',1)[-1] for e in errors if e.startswith(name)})
-        count=sum(urlsplit(x['url']).hostname==host for x in rows)
-        if manual and name=='OLX':
-            priced=sum(urlsplit(x['url']).hostname==host and x['p']>0 for x in rows)
-            lines.append(f'OLX у Chrome • карток {count}, з ціною {priced}')
-        if issues:
-            lines.append(name+(' • перевірено частково' if count else ' • перевірити не вдалося')+' — '+', '.join(issues))
-            if name=='OLX':lines.append(OL+'klyucharki/')
-        elif manual:
-            n=sum(urlsplit(x['url']).hostname==host for x in items)
-            lines.append(name+' • '+(f'нових пропозицій або знижень ціни — {n}' if n else 'нових пропозицій і знижень ціни не виявлено'))
-    lines.extend(e for e in errors if e.startswith('Facebook'))
-    return '\n'.join(lines)
+def report(state,errors):
+    stats=state.get('stats',{})
+    lines=['Перевірка Ключарок • до об’єднання повторів']
+    for name in sources:
+        issues=[e for e in errors if e.startswith(name)]
+        lines.append(name+' • '+str(stats.get(name,0))+(' • неповна перевірка' if issues else ''))
+    lines.append('Унікальних посилань OLX через агрегатори • '+str(stats.get('OLX',0)))
+    return '\n'.join(lines+sorted(errors))
 def main():
     global cfg
     token=os.environ['HOME_TOKEN'].strip()
@@ -312,25 +299,23 @@ def main():
             manual=True
             continue
         if cfg['owner']!=who:continue
-        if t in (NOW,'/check'):manual=True
+        if t in (NOW,'/check',STATUS):manual=True
         elif t=='Facebook':
             send('https://www.facebook.com/search/posts/?q='+quote('Ключарки нерухомість'))
         else:send('Ключарки • нові об’єкти та зниження цін. В історії пропозицій: '+str(state.get('count',0)))
     if cfg['owner']:
-        first_chrome=not state.get('browser_v1')
-        manual=manual or first_chrome
+        first_scan=not state.get('agg_v1')
+        manual=manual or first_scan
         errors=set()
-        rows=list(scan(errors))
-        state['browser_v1']=True
-        if not any(urlsplit(x['url']).hostname=='www.olx.ua' for x in rows) and not any(e.startswith('OLX') for e in errors):
-            errors.add('OLX • у видачі немає підтверджених карток Ключарок')
+        rows=scan(errors,state)
+        state['agg_v1']=True
         items=changes(rows,state)
         for rent in [False,True]:
             head='🔑 Оренда' if rent else '🏠 Продаж'
             msg=head
             for x in items:
                 if x['rent']!=rent:continue
-                line='\n\n'+x['label']+' • '+x['title']+'\n'+x['info']+'\n'+x['url']
+                line='\n\n'+x['label']+' • '+x['source']+'\n'+x['title']+'\n'+x['info']+'\n'+x['url']
                 if len(msg+line)>3500:send(msg);msg=head
                 msg+=line
             if msg!=head:send(msg)
@@ -338,7 +323,7 @@ def main():
         state['errors']={e:min(4,state.get('errors',{}).get(e,0)+1) for e in errors}
         warn=[e for e,n in state['errors'].items() if n==3 or manual]
         if manual or warn:
-            send(report(rows,errors if manual else warn,items,manual))
+            send(report(state,errors))
     if json.dumps(state,sort_keys=True)!=initial:persist(state,box)
 if __name__=='__main__':
     try:main()
