@@ -21,6 +21,10 @@ web.mount('https://',HTTPAdapter(max_retries=Retry(total=1,status_forcelist=[502
 def reason(exc):
     if isinstance(exc,requests.HTTPError):
         n=exc.response.status_code
+        if n==405:
+            if exc.response.headers.get('x-amzn-waf-action')=='challenge':
+                return 'HTTP 405 — сайт вимагає перевірки браузера'
+            return 'HTTP 405 — сервер відхилив запит'
         return 'HTTP '+str(n)+{403:' — доступ обмежено',429:' — забагато запитів',404:' — сторінку не знайдено'}.get(n,'')
     if isinstance(exc,requests.Timeout):return 'час очікування вичерпано'
     if isinstance(exc,requests.ConnectionError):return 'немає з’єднання'
@@ -57,11 +61,75 @@ def check(page):
 
 OL='https://www.olx.ua/uk/nedvizhimost/'
 RI='https://dom.ria.com/uk/'
+import sys,shutil,tempfile
+from contextlib import ExitStack
+
+class StopOLX(LayoutError):pass
+
+def open_browser(stack):
+    clean={k:v for k,v in os.environ.items() if k in ('PATH','HOME','LANG','TMPDIR','LD_LIBRARY_PATH','TZ')}
+    try:
+        import playwright.sync_api as api
+    except ModuleNotFoundError:
+        if os.getenv('GITHUB_ACTIONS')!='true':raise StopOLX('потрібна бібліотека playwright')
+        dep=stack.enter_context(tempfile.TemporaryDirectory())
+        try:
+            subprocess.run([sys.executable,'-m','pip','install','--quiet','--only-binary=:all:','--target',dep,'playwright==1.55.0'],env=clean,check=True,timeout=110)
+        except subprocess.SubprocessError:raise StopOLX('не встановився Playwright')
+        sys.path.insert(0,dep)
+        import playwright.sync_api as api
+    chrome=shutil.which('google-chrome') or shutil.which('chromium')
+    if not chrome:raise StopOLX('на сервері немає Chrome')
+    pw=stack.enter_context(api.sync_playwright())
+    try:
+        browser=pw.chromium.launch(executable_path=chrome,headless=True,env=clean)
+    except api.Error:raise StopOLX('Chrome не запустився')
+    stack.callback(browser.close)
+    page=browser.new_page(locale='uk-UA',accept_downloads=False)
+    page.set_default_timeout(12000)
+    page.on('popup',lambda p:p.close())
+    return page
+
+def document(tab,url):
+    from playwright.sync_api import TimeoutError as BrowserTimeout,Error as BrowserError
+    if urlsplit(url).hostname!='www.olx.ua' or not url.startswith('https://'):raise StopOLX('неправильна адреса OLX')
+    detail='/obyavlenie/' in url
+    target='[data-testid="ad-price-container"],[data-testid="prices-wrapper"],[data-testid="ad_description"]' if detail else '[data-cy="l-card"],[data-testid="l-card"],[data-testid="location-date"]'
+    try:
+        res=tab.goto(url,wait_until='domcontentloaded',timeout=30000)
+        status=res.status if res else 0
+        if status in (403,429):raise StopOLX('Chrome • HTTP '+str(status))
+        if detail and status in (404,410):return None
+        try:tab.locator(target).first.wait_for(state='attached',timeout=12000)
+        except BrowserTimeout:pass
+        if urlsplit(tab.url).hostname!='www.olx.ua':raise StopOLX('OLX перенаправив на інший сайт')
+        if not tab.locator(target).count():
+            body=tab.locator('body').inner_text(timeout=4000)
+            if re.search('captcha|verify you are human|access denied|підтвердьте, що ви|перевірка безпеки',body,re.I):
+                raise StopOLX('Chrome • потрібна перевірка доступу')
+            if status>=400:raise StopOLX('Chrome • HTTP '+str(status))
+            if detail and re.search('неактивне|видалено|недоступне|не знайдено',body,re.I):return None
+        return BeautifulSoup(tab.content(),'html.parser')
+    except BrowserTimeout:raise StopOLX('Chrome • час очікування вичерпано')
+    except BrowserError as exc:
+        code=re.search('net::ERR_[A-Z_]+',str(exc))
+        raise StopOLX('Chrome • '+(code[0] if code else 'помилка завантаження'))
+
 def scan(errors):
+    try:
+        with ExitStack() as stack:
+            page=open_browser(stack)
+            yield from scan_olx(errors,page)
+    except Exception as exc:
+        errors.add('OLX • '+reason(exc))
+    yield from scan_others(errors)
+
+def scan_olx(errors,tab):
+    started=time.monotonic()
     seen=set()
     for path in ['klyucharki/']+['mukachevo/q-'+x+'/' for x in ['ключарки','ключарках','ключарок']]:
         try:
-            page=get(OL+path)
+            page=document(tab,OL+path)
             cards=page.select('[data-cy="l-card"],[data-testid="l-card"]')
             if not cards:
                 for anchor in page.select('a[href*="/obyavlenie/"]'):
@@ -75,6 +143,7 @@ def scan(errors):
             if not any(c.select_one('[data-testid="location-date"]') for c in cards):
                 raise LayoutError('не розпізнано місце оголошення')
             for card in cards:
+                if time.monotonic()-started>390:raise StopOLX('не всі картки встигли завантажитись')
                 loc=txt(card.select_one('[data-testid="location-date"]'))
                 if not local(loc) and (path=='klyucharki/' or not loc.startswith('Мукачево')):continue
                 if card.find_previous(string=re.compile('оголошення на більшій відстані|Оголошення з інших регіонів',re.I)):break
@@ -85,7 +154,8 @@ def scan(errors):
                 seen.add(url)
                 try:
                     time.sleep(1)
-                    d=get(url)
+                    d=document(tab,url)
+                    if d is None:continue
                     if not check(d):continue
                     title=txt(d.select_one('h1,[data-testid=offer_title]')) or txt(card.select_one('[data-testid=card-title-link]'))
                     desc=txt(d.select_one('[data-testid=ad_description]'))
@@ -95,14 +165,19 @@ def scan(errors):
                     if not cost:cost=txt(d.select_one('[data-testid="prices-wrapper"]'))
                     if not desc and not cost:raise LayoutError('не розпізнано опис і ціну')
                     if not local(loc) and not local(title+' '+desc):continue
+                    if not price(cost)[0] and not re.search('обмін|договірна|безкоштовно',cost,re.I):errors.add('OLX • не всі ціни розпізнано')
                     if re.search('центр[ііу] Мукачева|у місті Мукачево|с[.]? Павшино',title+' '+desc,re.I) and not local(desc):continue
                     yield record(url,title,(params+' '+desc if 'Загальна площа' in params else desc+' '+params),cost,re.search('оренд|здам|подобов|аренд|сдам',txt(d.title),re.I))
+                except StopOLX:raise
                 except Exception as exc:
                     errors.add('OLX • картки • '+reason(exc))
-                    if isinstance(exc,requests.HTTPError) and exc.response.status_code in (403,429):break
+                    if isinstance(exc,requests.HTTPError) and exc.response.status_code in (403,405,429):break
+        except StopOLX:raise
         except Exception as exc:
             errors.add('OLX • '+reason(exc))
-            if isinstance(exc,requests.HTTPError) and exc.response.status_code in (403,429):break
+            if isinstance(exc,requests.HTTPError) and exc.response.status_code in (403,405,429):break
+def scan_others(errors):
+    seen=set()
     for path in ['prodazha-nedvizhimosti','arenda-nedvizhimosti','arenda-domov','arenda-kom-nedvizhimosti','arenda-uchastkov']:
         try:
             page=get(RI+path+'/kliucharky/')
@@ -199,6 +274,22 @@ def persist(state,box):
     statefile.write_bytes(box.encrypt(json.dumps(state).encode()))
     for args in [['add','homes.enc'],['commit','-m','Save Telegram search history'],['push','origin','HEAD']]:
         subprocess.run(['git',*args],check=True)
+def report(rows,errors,items,manual):
+    lines=[]
+    for name,host in [('OLX','www.olx.ua'),('DIM.RIA','dom.ria.com')]:
+        issues=sorted({e.split(' • ',1)[-1] for e in errors if e.startswith(name)})
+        count=sum(urlsplit(x['url']).hostname==host for x in rows)
+        if manual and name=='OLX':
+            priced=sum(urlsplit(x['url']).hostname==host and x['p']>0 for x in rows)
+            lines.append(f'OLX у Chrome • карток {count}, з ціною {priced}')
+        if issues:
+            lines.append(name+(' • перевірено частково' if count else ' • перевірити не вдалося')+' — '+', '.join(issues))
+            if name=='OLX':lines.append(OL+'klyucharki/')
+        elif manual:
+            n=sum(urlsplit(x['url']).hostname==host for x in items)
+            lines.append(name+' • '+(f'нових пропозицій або знижень ціни — {n}' if n else 'нових пропозицій і знижень ціни не виявлено'))
+    lines.extend(e for e in errors if e.startswith('Facebook'))
+    return '\n'.join(lines)
 def main():
     global cfg
     token=os.environ['HOME_TOKEN'].strip()
@@ -226,12 +317,14 @@ def main():
             send('https://www.facebook.com/search/posts/?q='+quote('Ключарки нерухомість'))
         else:send('Ключарки • нові об’єкти та зниження цін. В історії пропозицій: '+str(state.get('count',0)))
     if cfg['owner']:
+        first_chrome=not state.get('browser_v1')
+        manual=manual or first_chrome
         errors=set()
         rows=list(scan(errors))
+        state['browser_v1']=True
+        if not any(urlsplit(x['url']).hostname=='www.olx.ua' for x in rows) and not any(e.startswith('OLX') for e in errors):
+            errors.add('OLX • у видачі немає підтверджених карток Ключарок')
         items=changes(rows,state)
-        if manual:
-            count=sum(urlsplit(x['url']).hostname=='www.olx.ua' for x in rows)
-            send('OLX • отримано карток до відбору повторів — '+str(count)+(' • перевірка неповна' if any(e.startswith('OLX') for e in errors) else ''))
         for rent in [False,True]:
             head='🔑 Оренда' if rent else '🏠 Продаж'
             msg=head
@@ -241,14 +334,11 @@ def main():
                 if len(msg+line)>3500:send(msg);msg=head
                 msg+=line
             if msg!=head:send(msg)
-        if manual and not items:send('Нових об’єктів і знижень ціни не виявлено.')
         state['count']=state.get('count',0)+sum(x['fresh'] for x in items)
         state['errors']={e:min(4,state.get('errors',{}).get(e,0)+1) for e in errors}
         warn=[e for e,n in state['errors'].items() if n==3 or manual]
-        if warn:
-            note='Неповна перевірка\n'+'\n'.join(sorted(warn))
-            if any(e.startswith('OLX') for e in warn):note+='\nПереглянути Ключарки вручну\n'+OL+'klyucharki/'
-            send(note)
+        if manual or warn:
+            send(report(rows,errors if manual else warn,items,manual))
     if json.dumps(state,sort_keys=True)!=initial:persist(state,box)
 if __name__=='__main__':
     try:main()
